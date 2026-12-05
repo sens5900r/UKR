@@ -139,6 +139,30 @@ SID_SECTION = {
     "104": "세계",
 }
 
+PLACE_KO = {
+    "Kostiantynivka": "코스탼티니우카",
+    "Khmelnytskyi": "흐멜니츠키",
+    "Dnipropetrovsk": "드니프로페트로우스크",
+    "Zaporizhzhia": "자포리자",
+    "Kremenchuk": "크레멘추크",
+    "Zakarpattia": "자카르파탸",
+    "Sloviansk": "슬로비얀스크",
+    "Berdiansk": "베르단스크",
+    "Mykolaiv": "미콜라이우",
+    "Kharkiv": "하르키우",
+    "Merefa": "메레파",
+    "Kaniv": "카니우",
+    "Kyiv": "키이우",
+    "Rivne": "리우네",
+    "Odesa": "오데사",
+    "Sumy": "수미",
+}
+DISTRICTS = {
+    "Shevchenkivskyi": "셰우첸키우스키",
+    "Voznesenivskyi": "보즈네세니우스키",
+}
+
+
 AXIS_KO = {
     "Northern Slobozhanshchyna and Kursk": "북슬로보잔슈치나·쿠르스크",
     "Southern Slobozhanshchyna": "남슬로보잔슈치나",
@@ -524,7 +548,92 @@ def parse_war_update(paragraphs: list[str]) -> dict:
     return facts
 
 
+def _matched_number(match: re.Match | None) -> int:
+    if not match:
+        return 0
+    for group in match.groups():
+        if group:
+            return to_int(group)
+    return 0
+
+
+def extract_city_hit(title: str) -> dict | None:
+    if re.search(r"kills man, injures two|killing a man and injuring two", title, re.I):
+        return None
+    if re.search(r"\b(?:One|Civilian) killed, another injured\b", title):
+        killed, injured = 1, 1
+    else:
+        killed_match = re.search(rf"\b(?:(?:killed|kills|killing|kill) {NUM}|{NUM} killed)\b", title, re.I)
+        injured_match = re.search(rf"\b(?:injured|injures|injuring|injure) {NUM}\b", title, re.I)
+        killed = _matched_number(killed_match)
+        injured = _matched_number(injured_match)
+    if not killed and not injured:
+        return None
+    if re.search(r"Kyiv,\s*Kaniv", title):
+        label = "키이우와 카니우"
+    else:
+        primary = ""
+        earliest = len(title) + 1
+        for name, korean in PLACE_KO.items():
+            match = re.search(rf"\b{re.escape(name)}\b", title)
+            if match and match.start() < earliest:
+                earliest = match.start()
+                primary = korean
+        if not primary:
+            return None
+        label = primary
+        for name, korean in DISTRICTS.items():
+            if re.search(rf"\b{name}\b", title):
+                label = f"{label} {korean}"
+                break
+    if not injured and re.search(r"another injured|injuring another", title, re.I):
+        injured = 1
+    children_match = re.search(rf"including {NUM} child", title, re.I)
+    if re.search(r"\bshelling\b", title, re.I):
+        cause = "포격으로 "
+    elif re.search(r"\bdrone\b", title, re.I):
+        cause = "드론 공격으로 "
+    elif re.search(r"\bmissile\b", title, re.I):
+        cause = "미사일 공격으로 "
+    elif re.search(r"\bresidential\b", title, re.I):
+        cause = "주거지 공격으로 "
+    else:
+        cause = ""
+    via = "젤렌스키를 인용해 " if re.search(r"\bZelensky\b", title) else ""
+    return {
+        "label": label,
+        "killed": killed,
+        "injured": injured,
+        "children": to_int(children_match.group(1)) if children_match else 0,
+        "cause": cause,
+        "via": via,
+    }
+
+
+def prune_city_hits(hits: list[dict]) -> list[dict]:
+    kept: list[dict] = []
+    for hit in hits:
+        dominated = any(
+            other["label"] == hit["label"]
+            and other["killed"] >= hit["killed"]
+            and other["injured"] >= hit["injured"]
+            and (other["killed"] > hit["killed"] or other["injured"] > hit["injured"])
+            for other in hits
+        )
+        duplicate = any(
+            earlier["label"] == hit["label"]
+            and earlier["killed"] == hit["killed"]
+            and earlier["injured"] == hit["injured"]
+            for earlier in kept
+        )
+        if not dominated and not duplicate:
+            kept.append(hit)
+    kept.sort(key=lambda item: (item["killed"], item["injured"]), reverse=True)
+    return kept
+
+
 def absorb_item_facts(facts: dict, items: list[dict]) -> None:
+    hits: list[dict] = []
     for item in items:
         blob = f"{item['title']} {item['summary']}"
         engagements = re.search(r"(\d[\d,]*) combat engagements", blob, re.I)
@@ -564,6 +673,32 @@ def absorb_item_facts(facts: dict, items: list[dict]) -> None:
             facts["kyiv_hit"] = True
         if "Zaporizhzhia" in blob and re.search(r"kills man, injures two|killing a man and injuring two", blob, re.I):
             facts["zaporizhzhia_apartment"] = True
+        hit = extract_city_hit(item["title"])
+        if hit:
+            hits.append(hit)
+        barrage = re.search(rf"downs {NUM} Russian cruise missiles and {NUM} drones", blob, re.I)
+        if barrage:
+            facts["cruise_downed"] = to_int(barrage.group(1))
+            facts["drones_neutralized"] = to_int(barrage.group(2))
+        if "Kaniv" in blob and re.search(r"across (?:the )?dam|dam halted", blob, re.I):
+            facts["kaniv_dam"] = True
+        regions = re.search(r"hit (\d+) regions", blob, re.I)
+        if regions:
+            facts["regions_hit"] = int(regions.group(1))
+        if re.search(r"fiercest fighting in Kostiantynivka", item["title"], re.I):
+            facts["fiercest_axis"] = "코스탼티니우카"
+        if "Berdiansk" in item["title"] and "Rubicon" in item["title"]:
+            facts["berdiansk_rubicon"] = True
+        if "60만" in item["title"] and ("MI6" in blob or "해외정보국" in blob):
+            facts["mi6"] = True
+            facts["mi6_named"] = "메트러웰리" in blob
+            facts["mi6_total"] = "160만" in blob
+            facts["mi6_month"] = "5만" in blob
+        if "녹취록" in item["title"]:
+            facts["fake_transcript"] = True
+        if "핵시설" in item["title"]:
+            facts["nuclear_blame"] = True
+    facts["city_hits"] = prune_city_hits(hits)
 
 
 def heaviest_ground_axis(facts: dict) -> dict | None:
@@ -586,6 +721,8 @@ def build_points(facts: dict) -> list[str]:
         heavy = heaviest_ground_axis(facts)
         if heavy:
             sentence += f" 지상 공격이 가장 많이 기록된 축은 {heavy['ko']}({heavy['attacks']}회)입니다."
+        elif facts.get("fiercest_axis"):
+            sentence += f" 교전이 가장 거셌던 구간은 {facts['fiercest_axis']}입니다."
         points.append(sentence)
     if all(key in facts for key in ("airstrikes", "glide_bombs", "attack_drones", "shelling")):
         mlrs = f"(다연장 {facts['mlrs']}회)" if facts.get("mlrs") is not None else ""
@@ -606,9 +743,36 @@ def build_points(facts: dict) -> list[str]:
         points.append(
             f"우크라이나 방공군은 드론 {facts['drones_launched']}대 가운데 {facts['drones_downed']}대를 격추했다고 밝혔습니다."
         )
+    if facts.get("cruise_downed") and facts.get("drones_neutralized"):
+        points.append(
+            "우크린포름은 순항미사일 "
+            f"{facts['cruise_downed']}발과 드론 {facts['drones_neutralized']}대를 무력화했다고 전했습니다. "
+            "이 대수는 발사 대수와 다른 집계입니다."
+        )
+    if facts.get("regions_hit"):
+        points.append(
+            f"코레츠키 총리는 밤사이 공격 피해가 {facts['regions_hit']}개 주에 있다고 우크린포름이 전했습니다."
+        )
+    if facts.get("kaniv_dam"):
+        points.append("우크린포름은 카니우 미사일 공격으로 댐 통행이 멈췄고, 중요 시설 화재는 진화됐다고 전했습니다.")
+    for hit in facts.get("city_hits") or []:
+        parts = []
+        if hit["killed"]:
+            parts.append(f"사망 {hit['killed']}명")
+        if hit["injured"]:
+            injured = f"부상 {hit['injured']}명"
+            if hit["children"]:
+                injured += f"(어린이 {hit['children']}명)"
+            parts.append(injured)
+        points.append(
+            f"우크린포름은 {hit.get('via', '')}{hit['label']}에서 {hit.get('cause', '')}{', '.join(parts)}이라고 전했습니다."
+        )
+    if facts.get("berdiansk_rubicon"):
+        points.append("우크라이나군이 점령지 베르단스크의 러시아 루비콘 부대 거점을 때렸다고 우크린포름이 전했습니다.")
     if facts.get("kyiv_bridges"):
         points.append("키이우는 공습경보로 시내 다리를 일시 통제했습니다.")
-    if facts.get("kyiv_hit"):
+    kyiv_already = any(hit["label"].startswith("키이우") for hit in facts.get("city_hits") or [])
+    if facts.get("kyiv_hit") and not kyiv_already:
         points.append("키이우가 공격받았고, 우크라이나 구조대가 피해를 수습하고 있습니다.")
     if facts.get("izium_injured"):
         points.append(
@@ -624,6 +788,27 @@ def build_points(facts: dict) -> list[str]:
         points.append("젤렌스키는 안보 보장을 논의하기 위해 미국과 고위급 회동을 준비 중이라고 밝혔습니다.")
     if facts.get("huliaipole_companies"):
         points.append("아르미야인포름은 훌리아이폴레 인근에서 러시아 공격 부대 두 개 중대를 저지했다고 전했습니다.")
+    if facts.get("mi6"):
+        speaker = "블레이즈 메트러웰리 MI6 국장" if facts.get("mi6_named") else "MI6 국장"
+        if facts.get("mi6_total") and facts.get("mi6_month"):
+            spoken = "러시아군 사망자가 60만 명을 넘었고, 사상자는 160만 명 이상이며, 매달 약 5만 명이라고"
+        elif facts.get("mi6_total"):
+            spoken = "러시아군 사망자가 60만 명을 넘었고 사상자는 160만 명 이상이라고"
+        elif facts.get("mi6_month"):
+            spoken = "러시아군 사망자가 60만 명을 넘었고 매달 약 5만 명이라고"
+        else:
+            spoken = "러시아군 사망자가 60만 명을 넘었다고"
+        points.append(
+            f"뉴시스는 {speaker}이 {spoken} 말했다고 전했습니다. 총참모부 인원 손실 집계와 다른 기준입니다."
+        )
+    if facts.get("fake_transcript"):
+        points.append(
+            "한국 언론은 영국과 프랑스 정상이 전쟁을 2029년까지 끌자는 대화를 했다는 녹취록을, 음성도 없고 근거가 약한 문건으로 전했습니다."
+        )
+    if facts.get("nuclear_blame"):
+        points.append(
+            "뉴스1은 우크라이나 대통령실이 러시아의 핵시설 폭발 연루 의혹을 공격 확대의 명분으로 볼 수 있다고 했다고 전했습니다."
+        )
     return points
 
 
@@ -830,15 +1015,108 @@ def _md_link(title: str, url: str) -> str:
     return f"[{safe}]({url})" if url else safe
 
 
+def merge_x(report: dict, sidecar: dict) -> dict:
+    merged = dict(report)
+    merged["x_note"] = sidecar.get("note") or ""
+    merged["x_points"] = list(sidecar.get("points") or [])
+    merged["x_posts"] = list(sidecar.get("posts") or [])
+    merged["x_stories"] = list(sidecar.get("stories") or [])
+    if merged["x_note"]:
+        notes = list(merged.get("notes") or [])
+        if merged["x_note"] not in notes:
+            notes.insert(0, merged["x_note"])
+        merged["notes"] = notes
+    return merged
+
+
+def _x_markdown(report: dict) -> list[str]:
+    points = report.get("x_points") or []
+    posts = report.get("x_posts") or []
+    stories = report.get("x_stories") or []
+    if not points and not posts and not stories:
+        return []
+    lines = ["## X에서 본 동향", ""]
+    lines.extend(f"- {point}" for point in points)
+    if points:
+        lines.append("")
+    if posts:
+        lines.append("계정 게시물입니다.")
+        lines.append("")
+        for post in posts:
+            when = post.get("published_label") or "시각 미상"
+            lines.append(f"- {when} · {post['source']} · {_md_link(post['text'], post['url'])}")
+        lines.append("")
+    if stories:
+        lines.extend(
+            [
+                "### X 뉴스 묶음",
+                "",
+                "여러 게시물을 X가 묶은 요약입니다. 계정 게시물과 어긋나면 계정 게시물을 기준으로 봅니다.",
+                "",
+            ]
+        )
+        for story in stories:
+            when = story.get("published_label") or ""
+            prefix = f"{when} · " if when else ""
+            lines.append(f"- {prefix}{_md_link(story['name'], story['url'])}")
+            if story.get("summary"):
+                lines.append(f"  - {story['summary']}")
+        lines.append("")
+    return lines
+
+
+def _x_html(report: dict) -> str:
+    points = report.get("x_points") or []
+    posts = report.get("x_posts") or []
+    stories = report.get("x_stories") or []
+    if not points and not posts and not stories:
+        return ""
+    point_html = "".join(f"<li>{_esc(point)}</li>" for point in points)
+    post_html = ""
+    if posts:
+        rows = []
+        for post in posts:
+            when = _esc(post.get("published_label") or "시각 미상")
+            rows.append(
+                "<article>"
+                f'<p class="src">{when} · {_esc(post["source"])}</p>'
+                f'<p class="title"><a href="{_esc(post["url"])}">{_esc(post["text"])}</a></p>'
+                "</article>"
+            )
+        post_html = "<h3>계정 게시물</h3>" + "".join(rows)
+    story_html = ""
+    if stories:
+        rows = []
+        for story in stories:
+            when = story.get("published_label") or ""
+            prefix = f"{_esc(when)} · " if when else ""
+            summary = f'<p class="summary">{_esc(story["summary"])}</p>' if story.get("summary") else ""
+            rows.append(
+                "<article>"
+                f'<p class="title">{prefix}<a href="{_esc(story["url"])}">{_esc(story["name"])}</a></p>'
+                f"{summary}</article>"
+            )
+        story_html = (
+            "<h3>X 뉴스 묶음</h3>"
+            "<p class=\"meta\">여러 게시물을 X가 묶은 요약입니다. 계정 게시물과 어긋나면 계정 게시물을 기준으로 봅니다.</p>"
+            + "".join(rows)
+        )
+    return f"<h2>X에서 본 동향</h2><ul>{point_html}</ul>{post_html}{story_html}"
+
+
 def render_markdown(report: dict) -> str:
+    source_line = f"수집 시각: {report['collected_at']} (한국시간). 최근 {report['window_hours']}시간과 네이버 뉴스의 최근 1일을 모았습니다."
+    if report.get("x_posts"):
+        source_line += " 앞부분은 같은 기간의 X 계정 게시물입니다."
+    summary_heading = "통신 집계" if report.get("x_points") else "오늘 요지"
     lines = [
         f"# 우크라이나 동향 {report['coverage_date']}",
         "",
-        f"수집 시각: {report['collected_at']} (한국시간). 최근 {report['window_hours']}시간과 네이버 뉴스의 최근 1일을 모았습니다.",
-        "",
-        "## 오늘 요지",
+        source_line,
         "",
     ]
+    lines.extend(_x_markdown(report))
+    lines.extend([f"## {summary_heading}", ""])
     if report["points"]:
         lines.extend(f"- {point}" for point in report["points"])
     else:
@@ -887,6 +1165,10 @@ def _markdown_groups(items: list[dict], order: tuple[str, ...]) -> list[str]:
 
 def render_html(report: dict) -> str:
     points = "".join(f"<li>{_esc(point)}</li>" for point in report["points"]) or "<li>숫자로 묶을 전황 발표를 이번 수집에서 찾지 못했습니다.</li>"
+    summary_heading = "통신 집계" if report.get("x_points") else "오늘 요지"
+    source_line = f"수집 시각 {_esc(report['collected_at'])} (한국시간). 최근 {report['window_hours']}시간과 네이버 뉴스의 최근 1일입니다."
+    if report.get("x_posts"):
+        source_line += " 앞부분은 같은 기간의 X 계정 게시물입니다."
     axes = "".join(f"<li>{_esc(line)}</li>" for line in report["axis_lines"])
     axis_block = f"<h2>축별 기록</h2><ul>{axes}</ul>" if axes else ""
     foreign = [item for item in report["items"] if item["language"] != "ko"]
@@ -919,8 +1201,9 @@ def render_html(report: dict) -> str:
 <main>
 <p class="meta"><a href="../index.html">날짜 목록</a></p>
 <h1>우크라이나 동향 {_esc(report['coverage_date'])}</h1>
-<p class="meta">수집 시각 {_esc(report['collected_at'])} (한국시간). 최근 {report['window_hours']}시간과 네이버 뉴스의 최근 1일입니다.</p>
-<h2>오늘 요지</h2>
+<p class="meta">{source_line}</p>
+{_x_html(report)}
+<h2>{summary_heading}</h2>
 <ul>{points}</ul>
 {axis_block}
 <h2>현지·국제 보도</h2>
@@ -965,7 +1248,8 @@ def _html_groups(items: list[dict], order: tuple[str, ...]) -> str:
 def render_index(reports: list[dict]) -> str:
     rows = []
     for report in reports:
-        lead = report["points"][0] if report["points"] else "요지로 묶은 문장이 없습니다."
+        x_points = report.get("x_points") or []
+        lead = x_points[0] if x_points else (report["points"][0] if report["points"] else "요지로 묶은 문장이 없습니다.")
         rows.append(
             "<li>"
             f'<a href="briefings/{_esc(report["coverage_date"])}.html">{_esc(report["coverage_date"])}</a>'
@@ -995,7 +1279,7 @@ def render_index(reports: list[dict]) -> str:
 <body>
 <main>
 <h1>우크라이나 동향</h1>
-<p class="meta">매일 전황과 한국 언론 제목을 모읍니다. 시각은 한국시간입니다.</p>
+<p class="meta">X 계정 게시물, 전황, 한국 언론 제목을 모읍니다. 시각은 한국시간입니다.</p>
 <h2>일일 기록</h2>
 <ul>{body}</ul>
 <h2>2023년 스냅샷</h2>
@@ -1012,6 +1296,9 @@ def write_report(report: dict, root: Path) -> None:
     daily.mkdir(parents=True, exist_ok=True)
     briefings.mkdir(parents=True, exist_ok=True)
     date = report["coverage_date"]
+    sidecar_path = root / "data" / "x" / f"{date}.json"
+    if sidecar_path.exists():
+        report = merge_x(report, json.loads(sidecar_path.read_text(encoding="utf-8")))
     (daily / f"{date}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     with (daily / f"{date}.csv").open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(
