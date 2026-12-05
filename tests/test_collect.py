@@ -227,6 +227,59 @@ class CollectTest(unittest.TestCase):
             ["올렉산드리우카·오리히우·드니프로 축은 지상 공격이 없었습니다."],
         )
 
+    def test_city_hits_keep_separate_places_and_higher_tolls(self):
+        titles = [
+            "Zelensky: Four killed in Russian attacks on Kyiv, Kaniv",
+            "Russian strike on Kremenchuk kills two, injures 12",
+            "Russian drone strikes roadway in Kremenchuk, killing one, injuring three",
+            "Russian forces strike residential area in Zaporizhzhia, killing three",
+            "Russian shelling of Zaporizhzhia injures five, including two children",
+            "Russian drone strike on Merefa in Kharkiv region kills two civilians, injures two others",
+            "Civilian killed, another injured in Russian attack on Rivne",
+            "Russian strike on Zaporizhzhia apartment building kills man, injures two women",
+        ]
+        hits = collect.prune_city_hits([hit for title in titles if (hit := collect.extract_city_hit(title))])
+        labels = {(hit["label"], hit["killed"], hit["injured"], hit["children"]) for hit in hits}
+        self.assertIn(("키이우와 카니우", 4, 0, 0), labels)
+        self.assertIn(("크레멘추크", 2, 12, 0), labels)
+        self.assertNotIn(("크레멘추크", 1, 3, 0), labels)
+        self.assertIn(("자포리자", 3, 0, 0), labels)
+        self.assertIn(("자포리자", 0, 5, 2), labels)
+        zap = next(hit for hit in hits if hit["label"] == "자포리자" and hit["injured"] == 5)
+        self.assertEqual(zap["cause"], "포격으로 ")
+        kyiv = next(hit for hit in hits if hit["label"] == "키이우와 카니우")
+        self.assertEqual(kyiv["via"], "젤렌스키를 인용해 ")
+        self.assertIn(("메레파", 2, 2, 0), labels)
+        self.assertIn(("리우네", 1, 1, 0), labels)
+        self.assertFalse(any(hit["label"] == "자포리자" and hit["injured"] == 2 and hit["killed"] == 0 for hit in hits))
+        facts = {
+            "cruise_downed": 25,
+            "drones_neutralized": 92,
+            "kaniv_dam": True,
+            "regions_hit": 13,
+            "engagements": 192,
+            "fiercest_axis": "코스탼티니우카",
+            "city_hits": hits,
+            "kyiv_hit": True,
+            "mi6": True,
+            "mi6_named": True,
+            "mi6_total": True,
+            "mi6_month": True,
+            "fake_transcript": True,
+            "nuclear_blame": True,
+        }
+        text = "\n".join(collect.build_points(facts))
+        self.assertIn("교전은 192회", text)
+        self.assertIn("코스탼티니우카", text)
+        self.assertIn("순항미사일 25발과 드론 92대", text)
+        self.assertIn("13개 주", text)
+        self.assertIn("댐 통행이 멈췄고", text)
+        self.assertNotIn("키이우가 공격받았고", text)
+        self.assertIn("60만", text)
+        self.assertIn("160만", text)
+        self.assertIn("녹취록", text)
+        self.assertIn("핵시설", text)
+
     def test_html_escapes_titles(self):
         report = {
             "coverage_date": "2026-12-01",
@@ -265,6 +318,52 @@ class CollectTest(unittest.TestCase):
             self.assertEqual(saved["coverage_date"], "2026-12-01")
             self.assertTrue((root / "briefings" / "2026-12-01.md").exists())
             self.assertIn("2026-12-01", (root / "index.html").read_text(encoding="utf-8"))
+
+    def test_x_sidecar_leads_the_briefing(self):
+        report = collect.collect(now=NOW, fetch=fake_fetch, hours=36)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sidecar = root / "data" / "x"
+            sidecar.mkdir(parents=True)
+            (sidecar / "2026-12-01.json").write_text(
+                json.dumps(
+                    {
+                        "note": "계정 글과 뉴스 묶음을 구분합니다.",
+                        "points": ["엑스 요지 <안전>"],
+                        "posts": [
+                            {
+                                "published_label": "12-01 18:20",
+                                "source": "ZelenskyyUa",
+                                "text": "드론 123대",
+                                "url": "https://x.com/ZelenskyyUa/status/1",
+                            }
+                        ],
+                        "stories": [
+                            {
+                                "published_label": "12-01 22:00",
+                                "name": "묶음 제목",
+                                "summary": "요약 & 주의",
+                                "url": "https://x.com/i/trending/1",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            collect.write_report(report, root)
+            saved = json.loads((root / "data" / "daily" / "2026-12-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["x_points"][0], "엑스 요지 <안전>")
+            page = (root / "briefings" / "2026-12-01.md").read_text(encoding="utf-8")
+            html = (root / "briefings" / "2026-12-01.html").read_text(encoding="utf-8")
+            index = (root / "index.html").read_text(encoding="utf-8")
+            self.assertLess(page.index("## X에서 본 동향"), page.index("## 통신 집계"))
+            self.assertIn("드론 123대", page)
+            self.assertIn("묶음 제목", page)
+            self.assertIn("엑스 요지 &lt;안전&gt;", html)
+            self.assertNotIn("<안전>", html)
+            self.assertIn("요약 &amp; 주의", html)
+            self.assertIn("엑스 요지 &lt;안전&gt;", index)
 
 
 if __name__ == "__main__":
