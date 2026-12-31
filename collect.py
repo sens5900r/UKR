@@ -1039,6 +1039,8 @@ def _md_link(title: str, url: str) -> str:
 def merge_x(report: dict, sidecar: dict) -> dict:
     merged = dict(report)
     merged["x_note"] = sidecar.get("note") or ""
+    merged["x_lead"] = sidecar.get("lead") or ""
+    merged["x_countries"] = list(sidecar.get("countries") or [])
     merged["x_points"] = list(sidecar.get("points") or [])
     merged["x_posts"] = list(sidecar.get("posts") or [])
     merged["x_stories"] = list(sidecar.get("stories") or [])
@@ -1048,6 +1050,32 @@ def merge_x(report: dict, sidecar: dict) -> dict:
             notes.insert(0, merged["x_note"])
         merged["notes"] = notes
     return merged
+
+
+def _country_markdown(report: dict) -> list[str]:
+    countries = report.get("x_countries") or []
+    if not countries and not report.get("x_lead"):
+        return []
+    lines = ["## 여러 나라 종합", ""]
+    if report.get("x_lead"):
+        lines.extend([report["x_lead"], ""])
+    for country in countries:
+        lines.extend([f"### {country['name']}", ""])
+        lines.extend(f"- {point}" for point in country.get("points") or [])
+        lines.append("")
+    return lines
+
+
+def _country_html(report: dict) -> str:
+    countries = report.get("x_countries") or []
+    if not countries and not report.get("x_lead"):
+        return ""
+    lead = f"<p>{_esc(report['x_lead'])}</p>" if report.get("x_lead") else ""
+    blocks = []
+    for country in countries:
+        items = "".join(f"<li>{_esc(point)}</li>" for point in country.get("points") or [])
+        blocks.append(f"<h3>{_esc(country['name'])}</h3><ul>{items}</ul>")
+    return f"<h2>여러 나라 종합</h2>{lead}{''.join(blocks)}"
 
 
 def _x_markdown(report: dict) -> list[str]:
@@ -1127,7 +1155,9 @@ def _x_html(report: dict) -> str:
 
 def render_markdown(report: dict) -> str:
     source_line = f"수집 시각: {report['collected_at']} (한국시간). 최근 {report['window_hours']}시간과 네이버 뉴스의 최근 1일을 모았습니다."
-    if report.get("x_posts"):
+    if report.get("x_countries"):
+        source_line += " 앞부분은 여러 나라 발표를 출처별로 정리한 것이고, 이어서 X 계정 게시물입니다."
+    elif report.get("x_posts"):
         source_line += " 앞부분은 같은 기간의 X 계정 게시물입니다."
     summary_heading = "통신 집계" if report.get("x_points") else "오늘 요지"
     lines = [
@@ -1136,6 +1166,7 @@ def render_markdown(report: dict) -> str:
         source_line,
         "",
     ]
+    lines.extend(_country_markdown(report))
     lines.extend(_x_markdown(report))
     lines.extend([f"## {summary_heading}", ""])
     if report["points"]:
@@ -1188,7 +1219,9 @@ def render_html(report: dict) -> str:
     points = "".join(f"<li>{_esc(point)}</li>" for point in report["points"]) or "<li>숫자로 묶을 전황 발표를 이번 수집에서 찾지 못했습니다.</li>"
     summary_heading = "통신 집계" if report.get("x_points") else "오늘 요지"
     source_line = f"수집 시각 {_esc(report['collected_at'])} (한국시간). 최근 {report['window_hours']}시간과 네이버 뉴스의 최근 1일입니다."
-    if report.get("x_posts"):
+    if report.get("x_countries"):
+        source_line += " 앞부분은 여러 나라 발표를 출처별로 정리한 것이고, 이어서 X 계정 게시물입니다."
+    elif report.get("x_posts"):
         source_line += " 앞부분은 같은 기간의 X 계정 게시물입니다."
     axes = "".join(f"<li>{_esc(line)}</li>" for line in report["axis_lines"])
     axis_block = f"<h2>축별 기록</h2><ul>{axes}</ul>" if axes else ""
@@ -1223,6 +1256,7 @@ def render_html(report: dict) -> str:
 <p class="meta"><a href="../index.html">날짜 목록</a></p>
 <h1>우크라이나 동향 {_esc(report['coverage_date'])}</h1>
 <p class="meta">{source_line}</p>
+{_country_html(report)}
 {_x_html(report)}
 <h2>{summary_heading}</h2>
 <ul>{points}</ul>
@@ -1270,7 +1304,7 @@ def render_index(reports: list[dict]) -> str:
     rows = []
     for report in reports:
         x_points = report.get("x_points") or []
-        lead = x_points[0] if x_points else (report["points"][0] if report["points"] else "요지로 묶은 문장이 없습니다.")
+        lead = report.get("x_lead") or (x_points[0] if x_points else (report["points"][0] if report["points"] else "요지로 묶은 문장이 없습니다."))
         rows.append(
             "<li>"
             f'<a href="briefings/{_esc(report["coverage_date"])}.html">{_esc(report["coverage_date"])}</a>'

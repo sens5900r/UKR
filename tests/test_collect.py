@@ -341,6 +341,8 @@ class CollectTest(unittest.TestCase):
                 json.dumps(
                     {
                         "note": "계정 글과 뉴스 묶음을 구분합니다.",
+                        "lead": "나라별 한 줄",
+                        "countries": [{"name": "우크라이나", "points": ["우크라이나 문장"]}],
                         "points": ["엑스 요지 <안전>"],
                         "posts": [
                             {
@@ -369,13 +371,17 @@ class CollectTest(unittest.TestCase):
             page = (root / "briefings" / "2026-12-01.md").read_text(encoding="utf-8")
             html = (root / "briefings" / "2026-12-01.html").read_text(encoding="utf-8")
             index = (root / "index.html").read_text(encoding="utf-8")
+            self.assertLess(page.index("## 여러 나라 종합"), page.index("## X에서 본 동향"))
             self.assertLess(page.index("## X에서 본 동향"), page.index("## 통신 집계"))
+            self.assertIn("### 우크라이나", page)
+            self.assertIn("나라별 한 줄", index)
             self.assertIn("드론 123대", page)
             self.assertIn("묶음 제목", page)
             self.assertIn("엑스 요지 &lt;안전&gt;", html)
             self.assertNotIn("<안전>", html)
             self.assertIn("요약 &amp; 주의", html)
-            self.assertIn("엑스 요지 &lt;안전&gt;", index)
+            self.assertIn("나라별 한 줄", index)
+            self.assertIn("우크라이나 문장", html)
 
 
 if __name__ == "__main__":
